@@ -1,0 +1,8 @@
+
+.maintenance-page {
+    padding: 150px;
+}
+
+.maintenance-page #name-and-slogan {
+    display: none;
+}

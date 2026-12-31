@@ -1,0 +1,216 @@
+<?php
+/**
+ * @file
+ * Provide a feed mapper for hierarchical taxonomy terms.
+ *
+ * Original developer: manarth, https://drupal.org/user/321496
+ * Original repository: https://drupal.org/sandbox/manarth/1540722
+ *
+ * Forked by: Laurens Meurs, wiedes.nl / https://drupal.org/user/1139006s
+ */
+
+define('FEEDS_TAXONOMY_HIERARCHY_DEFAULT_SEPARATOR', '>>');
+
+/**
+ * Implements hook_feeds_processor_targets_alter().
+ */
+function feeds_taxonomy_hierarchy_feeds_processor_targets_alter(&$targets, $entity_type, $bundle_name) {
+  foreach (field_info_instances($entity_type, $bundle_name) as $name => $instance) {
+    $info = field_info_field($name);
+    if ($info['type'] == 'taxonomy_term_reference') {
+      $targets["{$name}_hierarchical"] = array(
+        'name' => t('@name: hierarchical by term name', array('@name' => check_plain($instance['label']))),
+        'callback' => 'feeds_taxonomy_hierarchy__feeds_set_target',
+        'description' => t('The @label field of the node.', array('@label' => $instance['label'])),
+        'form_callback' => 'feeds_taxonomy_hierarchy_form_callback',
+        'summary_callback' => 'feeds_taxonomy_hierarchy_summary_callback',
+      );
+    }
+  }
+}
+
+/**
+ * Settings form callback.
+ */
+function feeds_taxonomy_hierarchy_form_callback($mapping, $target, $form, $form_state) {
+  return array(
+    // Separator textfield.
+    'separator' => array(
+      '#type' => 'textfield',
+      '#title' => t('Separator'),
+      '#default_value' => !empty($mapping['separator']) ? $mapping['separator'] : FEEDS_TAXONOMY_HIERARCHY_DEFAULT_SEPARATOR,
+    ),
+  );
+}
+
+/**
+ * Summary callback.
+ */
+function feeds_taxonomy_hierarchy_summary_callback($mapping, $target, $form, $form_state) {
+  // Get separator from setting or default value.
+  $separator = !empty($mapping['separator']) ? $mapping['separator'] : FEEDS_TAXONOMY_HIERARCHY_DEFAULT_SEPARATOR;
+
+  // Return summary.
+  return t('Separator: %separator', array('%separator' => $separator));
+}
+
+/**
+ * Callback for mapping. Here is where the actual mapping happens.
+ *
+ * @todo Do not create new terms for non-autotag fields.
+ */
+function feeds_taxonomy_hierarchy__feeds_set_target($source, $entity, $target, array $terms, $mapping = array()) {
+  $cache = &drupal_static(__FUNCTION__);
+  // dpm(func_get_args());
+
+  if (empty($terms)) {
+    return;
+  }
+  // Handle non-multiple values.
+  elseif (!is_array($terms)) {
+    $terms = array($terms);
+  }
+
+  // Strip the '_hierarchical' suffic from target.
+  $target = substr($target, 0, -13);
+
+  // Get field info.
+  $info = field_info_field($target);
+
+  // Cache allowed values.
+  if (!isset($cache['allowed_values'][$target])) {
+    $cache['allowed_values'][$target] = taxonomy_allowed_values($info);
+  }
+
+  // Cache allowed vocabularies.
+  if (!isset($cache['allowed_vocabularies'][$target])) {
+    foreach ($info['settings']['allowed_values'] as $tree) {
+      // See http://drupal.org/node/881530.
+      if (isset($tree['vocabulary']) && !empty($tree['vocabulary'])) {
+        $vocabulary = taxonomy_vocabulary_machine_name_load($tree['vocabulary']);
+      }
+      elseif (isset($tree['vid']) && !empty($tree['vid'])) {
+        $vocabulary = taxonomy_vocabulary_load($tree['vid']);
+      }
+      else {
+        // Is this possible? Warn user? Exit function?
+      }
+
+      // Cache vocabulary's machine name by id.
+      $cache['allowed_vocabularies'][$target][$vocabulary->vid] = $vocabulary->machine_name;
+    }
+  }
+
+  // Get vocabulary id.
+  $vocabulary_id = (int) key($cache['allowed_vocabularies'][$target]);
+
+  // Get entity field or define new array.
+  $field = isset($entity->$target) ? $entity->$target : array(LANGUAGE_NONE => array());
+
+  // Allow for multiple mappings to the same target.
+  $delta = count($field[LANGUAGE_NONE]);
+
+  // Iterate through all term values.
+  foreach ($terms as $term) {
+    // Break if field's maximum amount of allowed values has been reached.
+    if ($info['cardinality'] == $delta) {
+      break;
+    }
+
+    // Get id of highest term from a list of hierarchical terms.
+    $highest_term_id = feeds_taxonomy_hierarchy__handle_hierarchical_terms($cache['allowed_values'][$target], $mapping, $vocabulary_id, $term);
+
+    // If we received a term id.
+    if ($highest_term_id) {
+      // Add it to the entity's field's values.
+      $field[LANGUAGE_NONE][] = array('tid' => $highest_term_id);
+
+      // Increment delta.
+      $delta++;
+    }
+  }
+
+  // Set entity's field.
+  $entity->$target = $field;
+}
+
+/**
+ * Handle hierarchical terms by name.
+ */
+function feeds_taxonomy_hierarchy__handle_hierarchical_terms(&$allowed_values, $mapping, $vocabulary_id, $term_names) {
+  // Get separator from setting or default value.
+  $separator = !empty($mapping['separator']) ? $mapping['separator'] : FEEDS_TAXONOMY_HIERARCHY_DEFAULT_SEPARATOR;
+
+  // Remove white spaces around term names.
+  $term_names = preg_replace('#\s*' . preg_quote($separator) . '\s*#', $separator, trim($term_names));
+
+  // This variable is used as a parent id and to hold the id of the most
+  // specific term in the array with hierarchical term names.
+  $highest_term_id = 0;
+
+  // Iterate through all hierarchical terms by name.
+  foreach (explode($separator, $term_names) as $term_name) {
+    // Try to get the id of an existing term.
+    if ($term_id = feeds_taxonomy_hierarchy__get_term_id_by_parent_id_and_name($vocabulary_id, $highest_term_id, $term_name)) {
+      // If this term's id is an allowed value.
+      if (1 || isset($allowed_values[$term_id])) {
+        // Use term's id as highest id.
+        $highest_term_id = $term_id;
+      }
+      // Return if this term's id is NOT an allowed value.
+      else {
+        return $highest_term_id;
+      }
+    }
+    // If no existing term has been found.
+    else {
+      // Create new term.
+      $term = feeds_taxonomy_hierarchy__create_term($vocabulary_id, $highest_term_id, $term_name);
+
+      // Add term id to the list of allowed values.
+      $allowed_values[$term_id] = $term->name;
+
+      // Use new term's id as highest id.
+      $highest_term_id = $term->tid;
+    }
+  }
+
+  return $highest_term_id;
+}
+
+/**
+ * Create a new term.
+ */
+function feeds_taxonomy_hierarchy__create_term($vocabulary_id, $parent_id, $term_name) {
+  // Define new term.
+  $term = new stdClass();
+  $term->name = $term_name;
+  $term->vid = $vocabulary_id;
+  $term->parent = $parent_id;
+
+  // Save new term.
+  taxonomy_term_save($term);
+
+  // Return term.
+  return $term;
+}
+
+/**
+ * Try to get term id by the term's parent id and term name.
+ */
+function feeds_taxonomy_hierarchy__get_term_id_by_parent_id_and_name($vocabulary_id, $parent_id, $term_name) {
+  // Build and execute query to find term id.
+  $query = db_select('taxonomy_term_data', 'td');
+  $query->join('taxonomy_term_hierarchy', 'th', 'td.tid=th.tid');
+
+  $result = $query
+    ->fields('td', array('tid'))
+    ->condition('vid', (int) $vocabulary_id)
+    ->condition('parent', (int) $parent_id)
+    ->condition('name', $term_name)
+    ->execute()
+    ->fetchObject();
+
+  // Return term id or false.
+  return isset($result->tid) ? $result->tid : FALSE;
+}

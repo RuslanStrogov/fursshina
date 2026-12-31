@@ -1,0 +1,9 @@
+name = MD Orenmode Watch
+description = Select this profile to install demo profile for MD Orenmode Watch theme.
+core = 7.x
+dependencies[] = node
+dependencies[] = contact
+files[] = mdorenmode_watch.profile
+
+version = "7.32"
+project = "drupal"
